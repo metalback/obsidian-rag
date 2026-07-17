@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
 Ingest Obsidian vault into Qdrant with Gemma embeddings.
+Skips unchanged files (by modified date) and cleans up deleted files.
 Usage: python ingest.py /path/to/vault
 """
 
@@ -17,6 +18,7 @@ QDRANT_URL = "http://localhost:6333"
 COLLECTION = "obsidian_vault"
 EMBED_MODEL = "embeddinggemma:300m"
 
+
 def get_embedding(text: str) -> list[float]:
     """Get embedding from Ollama."""
     resp = requests.post(
@@ -25,6 +27,7 @@ def get_embedding(text: str) -> list[float]:
     )
     resp.raise_for_status()
     return resp.json()["embedding"]
+
 
 def chunk_text(text: str, max_chars: int = 1000, overlap: int = 200) -> list[str]:
     """Split text into overlapping chunks."""
@@ -37,6 +40,7 @@ def chunk_text(text: str, max_chars: int = 1000, overlap: int = 200) -> list[str
             chunks.append(chunk.strip())
         start = end - overlap
     return chunks
+
 
 def read_markdown(path: Path) -> dict | None:
     """Read a markdown file and extract metadata."""
@@ -61,6 +65,7 @@ def read_markdown(path: Path) -> dict | None:
     except Exception as e:
         print(f"Error reading {path}: {e}")
         return None
+
 
 def init_collection():
     """Initialize Qdrant collection."""
@@ -87,17 +92,74 @@ def init_collection():
     resp.raise_for_status()
     print(f"Created collection '{COLLECTION}' with dimension {dim}")
 
+
+def get_existing_index() -> dict[str, dict]:
+    """Fetch all existing points from Qdrant, grouped by file path.
+    
+    Returns: {path: {point_ids: [id, ...], modified: str}}
+    """
+    existing = {}
+    offset = None
+    
+    while True:
+        body = {"limit": 100, "with_payload": ["path", "modified"], "with_vector": False}
+        if offset:
+            body["offset"] = offset
+        
+        resp = requests.post(
+            f"{QDRANT_URL}/collections/{COLLECTION}/points/scroll",
+            json=body
+        )
+        resp.raise_for_status()
+        result = resp.json()["result"]
+        
+        for point in result["points"]:
+            path = point["payload"]["path"]
+            if path not in existing:
+                existing[path] = {"point_ids": [], "modified": None}
+            existing[path]["point_ids"].append(point["id"])
+            existing[path]["modified"] = point["payload"]["modified"]
+        
+        offset = result.get("next_page_offset")
+        if not offset:
+            break
+    
+    return existing
+
+
+def delete_points(point_ids: list[str]):
+    """Delete points from Qdrant by IDs."""
+    if not point_ids:
+        return
+    resp = requests.post(
+        f"{QDRANT_URL}/collections/{COLLECTION}/points/delete",
+        json={"points": point_ids}
+    )
+    resp.raise_for_status()
+    print(f"  Deleted {len(point_ids)} orphaned points")
+
+
 def ingest_vault(vault_path: str):
-    """Ingest all markdown files from vault."""
+    """Ingest all markdown files from vault, skipping unchanged files."""
     vault = Path(vault_path)
     if not vault.exists():
         print(f"Vault not found: {vault_path}")
         sys.exit(1)
     
     md_files = list(vault.rglob("*.md"))
-    print(f"Found {len(md_files)} markdown files")
+    print(f"Found {len(md_files)} markdown files in vault")
     
     init_collection()
+    
+    # Build index of what's already in Qdrant
+    existing = get_existing_index()
+    print(f"Found {len(existing)} files already indexed in Qdrant")
+    
+    # Track which vault paths we've seen (for cleanup)
+    seen_paths = set()
+    skipped = 0
+    updated = 0
+    new = 0
     
     points = []
     for i, md_file in enumerate(md_files):
@@ -105,8 +167,25 @@ def ingest_vault(vault_path: str):
         if not doc:
             continue
         
+        seen_paths.add(doc["path"])
+        
+        # Check if file is unchanged
+        if doc["path"] in existing:
+            qdrant_modified = existing[doc["path"]]["modified"]
+            if qdrant_modified == doc["modified"]:
+                skipped += 1
+                continue
+            else:
+                # File changed — delete old points before re-ingesting
+                print(f"[{i+1}/{len(md_files)}] {md_file.name} (modified, re-indexing)")
+                delete_points(existing[doc["path"]]["point_ids"])
+                updated += 1
+        else:
+            print(f"[{i+1}/{len(md_files)}] {md_file.name} (new)")
+            new += 1
+        
         chunks = chunk_text(doc["content"])
-        print(f"[{i+1}/{len(md_files)}] {md_file.name} → {len(chunks)} chunks")
+        print(f"  → {len(chunks)} chunks")
         
         for j, chunk in enumerate(chunks):
             try:
@@ -137,7 +216,26 @@ def ingest_vault(vault_path: str):
     if points:
         upsert_batch(points)
     
+    # Cleanup: remove points for files that no longer exist
+    orphaned_paths = set(existing.keys()) - seen_paths
+    if orphaned_paths:
+        print(f"\nCleaning up {len(orphaned_paths)} deleted files...")
+        for path in orphaned_paths:
+            print(f"  Removing {Path(path).name}")
+            delete_points(existing[path]["point_ids"])
+    else:
+        print("\nNo orphaned files found.")
+    
+    # Summary
+    print(f"\n{'='*40}")
+    print(f"Summary:")
+    print(f"  Skipped (unchanged): {skipped}")
+    print(f"  Updated (modified):  {updated}")
+    print(f"  New files:           {new}")
+    print(f"  Orphaned removed:    {len(orphaned_paths)}")
+    print(f"{'='*40}")
     print("Ingestion complete!")
+
 
 def upsert_batch(points: list):
     """Upsert a batch of points to Qdrant."""
@@ -147,6 +245,7 @@ def upsert_batch(points: list):
     )
     resp.raise_for_status()
     print(f"  Upserted {len(points)} points")
+
 
 if __name__ == "__main__":
     vault_path = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/Obsidian/Brain")
